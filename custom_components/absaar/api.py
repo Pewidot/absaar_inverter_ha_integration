@@ -1,6 +1,7 @@
 """API client for Absaar Inverter."""
 
 import logging
+
 import requests
 
 from .const import BASE_URL
@@ -105,11 +106,11 @@ class AbsaarAPI:
 
             if response.status_code == 200 and data.get("code") == 200:
                 return data
-            else:
-                _LOGGER.error("API request to %s failed: %s", url, data)
-                return None
-        except requests.exceptions.RequestException as e:
-            _LOGGER.error("Error during API request to %s: %s", url, e)
+            # Logged by the coordinator if the whole update fails
+            _LOGGER.debug("API request to %s failed: %s", url, data)
+            return None
+        except (requests.exceptions.RequestException, AttributeError) as e:
+            _LOGGER.debug("Error during API request to %s: %s", url, e)
             return None
 
     def get_stations(self) -> dict | None:
@@ -131,7 +132,19 @@ class AbsaarAPI:
         return self._request(url, payload)
 
     def fetch_all_data(self) -> dict:
-        """Fetch all data from the API with fresh authentication."""
+        """Fetch all data from the API with fresh authentication.
+
+        Raises AbsaarConnectionError when the answer is missing or malformed.
+        """
+        try:
+            return self._fetch_all_data()
+        except (KeyError, TypeError, AttributeError) as err:
+            raise AbsaarConnectionError(
+                f"Unexpected answer from the Absaar cloud: {err!r}"
+            ) from err
+
+    def _fetch_all_data(self) -> dict:
+        """Fetch stations, collectors and inverter data."""
         # Re-authenticate every fetch cycle to ensure fresh token. A rejected
         # login raises AbsaarAuthError, which stops polling and starts reauth.
         self.authenticate()

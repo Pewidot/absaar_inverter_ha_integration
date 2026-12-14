@@ -15,6 +15,9 @@ CONF_POLL_DELAY = "poll_delay"
 CONF_DATALOGGER_URL = "datalogger_url"
 CONF_DATALOGGER_USERNAME = "datalogger_username"
 CONF_DATALOGGER_PASSWORD = "datalogger_password"
+# Address the datalogger connects from; set by the user or learned from the
+# first connection. Connections from anywhere else are refused.
+CONF_DATALOGGER_IP = "datalogger_ip"
 CONF_LISTENER_IP = "listener_ip"
 CONF_IP_CHECK_INTERVAL = "ip_check_interval"
 

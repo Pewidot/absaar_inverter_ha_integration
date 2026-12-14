@@ -160,7 +160,7 @@ async def test_poll_connection_error_keeps_polling_without_reauth(hass, cloud_en
         fetch.return_value = deepcopy(CLOUD_DATA)
         assert await hass.config_entries.async_setup(cloud_entry.entry_id)
         await hass.async_block_till_done()
-        coordinator = hass.data[DOMAIN][cloud_entry.entry_id]["coordinator"]
+        coordinator = cloud_entry.runtime_data.coordinator
 
         fetch.side_effect = AbsaarConnectionError("offline")
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=3))

@@ -5,10 +5,13 @@
     "@Pewidot"
   ],
   "config_flow": true,
+  "dependencies": [
+    "network"
+  ],
   "documentation": "https://github.com/Pewidot/absaar_inverter_ha_integration",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/Pewidot/absaar_inverter_ha_integration/issues",
   "requirements": [],
-  "version": "2.3.0"
+  "version": "2.4.0"
 }

@@ -14,6 +14,7 @@ offsets. We re-query every poll_delay seconds.
 """
 
 import asyncio
+import ipaddress
 import logging
 import re
 import socket
@@ -21,12 +22,12 @@ import struct
 import time
 from urllib.parse import urlparse
 
-import requests
-from requests.auth import HTTPBasicAuth
-
 import homeassistant.util.dt as dt_util
+import requests
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_call_later
+from requests.auth import HTTPBasicAuth
 
 from .const import DOMAIN
 
@@ -70,7 +71,16 @@ FIELDS = {
     90: ("ac_power", 1),
 }
 
-IP_SETTING_RE = re.compile(r'var net_setting_ip\s*=\s*"([^"]+)"')
+# The settings page holds the current values as JavaScript variables, e.g.
+# var net_setting_ip = "192.168.1.10";
+SETTING_RE = re.compile(r'var net_setting_(\w+)\s*=\s*"([^"]*)"')
+# Sent when re-pointing if the page shows no timeout of its own; the value
+# the datalogger's web UI posts by default.
+DEFAULT_TCP_TIMEOUT = "300"
+
+
+class _Rejected(Exception):
+    """The connection is not from this entry's datalogger."""
 
 
 class AbsaarLocalHub:
@@ -88,6 +98,7 @@ class AbsaarLocalHub:
         datalogger_password: str,
         listener_ip: str,
         ip_check_interval: int,
+        datalogger_ip: str = "",
     ) -> None:
         """Initialize the hub."""
         self._hass = hass
@@ -102,6 +113,11 @@ class AbsaarLocalHub:
         self._datalogger_password = datalogger_password
         self._listener_ip = (listener_ip or "").strip()
         self._ip_check_interval = max(int(ip_check_interval), 30)
+        # Only the datalogger may connect: the address set or learned for it,
+        # and the host of its web address.
+        self._datalogger_ip = (datalogger_ip or "").strip()
+        self._datalogger_host = urlparse(url).hostname if url else None
+        self._rejected: set[tuple[str | None, str]] = set()
 
         self.serial = (serial or "").strip()
         self.data: dict[str, float] = {}
@@ -114,13 +130,13 @@ class AbsaarLocalHub:
         self._offline_timer = None
         self._check_failures = 0
         self._verified_target: str | None = None
+        self._unset_target_warned: str | None = None
         self._repoint_count = 0
         self._last_repoint = 0.0
-        # Set by __init__: called (in the event loop) when the inverter
-        # reports a serial we haven't seen yet, so entity unique IDs can be
-        # anchored to the hardware instead of the config entry.
-        self.on_serial = None
-        self._reported_serial = ""
+        # Set by __init__: called (in the event loop) with the serial and the
+        # datalogger address when either is learned for the first time, so
+        # they can be stored and unique IDs anchored to the hardware.
+        self.on_identity = None
 
     @property
     def signal(self) -> str:
@@ -139,7 +155,9 @@ class AbsaarLocalHub:
         )
         _LOGGER.info("Absaar local mode listening on TCP port %s", self._port)
         if self._datalogger_url:
-            self._ip_task = self._hass.loop.create_task(self._ip_check_loop())
+            self._ip_task = self._hass.async_create_background_task(
+                self._ip_check_loop(), f"{DOMAIN} datalogger IP check {self._port}"
+            )
 
     async def async_stop(self) -> None:
         """Stop the server and background tasks."""
@@ -157,10 +175,52 @@ class AbsaarLocalHub:
 
     # ── TCP handling ─────────────────────────────────────────────────────────
 
+    async def _allowed_ips(self) -> set[str]:
+        """Addresses the datalogger may connect from (empty: not known yet)."""
+        allowed = {self._datalogger_ip} if self._datalogger_ip else set()
+        host = self._datalogger_host
+        if host:
+            try:
+                allowed.add(str(ipaddress.ip_address(host)))
+            except ValueError:
+                try:
+                    _, _, ips = await self._hass.async_add_executor_job(
+                        socket.gethostbyname_ex, host
+                    )
+                except OSError as err:
+                    _LOGGER.debug("Cannot resolve datalogger host %s: %s", host, err)
+                else:
+                    allowed.update(ips)
+            # Something must be allowed once a web address is set, so an
+            # unresolvable host doesn't fall back to accepting anyone.
+            allowed.add(host)
+        return allowed
+
+    def _reject(self, peer_ip: str | None, reason: str) -> None:
+        """Log a refused connection once per address and reason."""
+        if (peer_ip, reason) in self._rejected:
+            _LOGGER.debug("Refused connection from %s: %s", peer_ip, reason)
+            return
+        self._rejected.add((peer_ip, reason))
+        _LOGGER.warning(
+            "Refused connection from %s on port %s: %s", peer_ip, self._port, reason
+        )
+
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         peer = writer.get_extra_info("peername")
+        peer_ip = peer[0] if peer else None
+        allowed = await self._allowed_ips()
+        if allowed and peer_ip not in allowed:
+            self._reject(
+                peer_ip,
+                f"only {', '.join(sorted(allowed))} is accepted. If the datalogger "
+                "got a new address, update it under Configure on the integration "
+                "entry",
+            )
+            writer.close()
+            return
         _LOGGER.debug("Datalogger connected from %s", peer)
 
         # The datalogger only ever holds one session; a new connection means
@@ -181,7 +241,7 @@ class AbsaarLocalHub:
             while True:
                 try:
                     chunk = await asyncio.wait_for(reader.read(1024), timeout=timeout)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     if not proactive_sent:
                         proactive_sent = True
                         timeout = data_timeout
@@ -196,8 +256,10 @@ class AbsaarLocalHub:
                     break
                 timeout = data_timeout
                 buf += chunk
-                buf = await self._process_buffer(buf, writer)
-        except (ConnectionResetError, OSError) as err:
+                buf = await self._process_buffer(buf, writer, peer_ip)
+        except _Rejected as err:
+            self._reject(peer_ip, str(err))
+        except OSError as err:
             _LOGGER.debug("Connection error from %s: %s", peer, err)
         finally:
             if self._writer is writer:
@@ -207,7 +269,9 @@ class AbsaarLocalHub:
                 self._schedule_offline()
             writer.close()
 
-    async def _process_buffer(self, buf: bytes, writer: asyncio.StreamWriter) -> bytes:
+    async def _process_buffer(
+        self, buf: bytes, writer: asyncio.StreamWriter, peer_ip: str | None = None
+    ) -> bytes:
         """Extract and handle all complete frames in the buffer."""
         while len(buf) >= 6:
             if buf[:2] != MAGIC:
@@ -230,12 +294,14 @@ class AbsaarLocalHub:
 
             if cmd == 0x01 and subcmd == 0x01 and len(frame) == LOGIN_LEN:
                 reported = frame[8:18].decode("ascii", errors="replace").rstrip("\x00")
-                self._learn_serial(reported)
+                self._check_identity(reported, peer_ip)
                 _LOGGER.debug("Login from serial %s, sending query", self.serial)
                 writer.write(self._build_query())
                 await writer.drain()
 
             elif cmd == 0x01 and subcmd == 0x02 and len(frame) == DATA_LEN:
+                serial = frame[8:18].decode("ascii", errors="replace").rstrip("\x00")
+                self._check_identity(serial, peer_ip)
                 self._handle_data_frame(frame)
                 await asyncio.sleep(self._poll_delay)
                 writer.write(self._build_query())
@@ -250,19 +316,30 @@ class AbsaarLocalHub:
                 )
         return buf
 
-    def _learn_serial(self, serial: str) -> None:
-        """Remember the inverter serial and announce it once."""
-        if not serial:
-            return
-        self.serial = serial
-        if serial != self._reported_serial:
-            self._reported_serial = serial
-            if self.on_serial is not None:
-                self.on_serial(serial)
+    def _check_identity(self, serial: str, peer_ip: str | None) -> None:
+        """Accept frames only from this entry's inverter.
+
+        The serial is learned once and then fixed: a frame reporting another
+        serial ends the connection instead of re-anchoring the entities. The
+        datalogger's address is learned with the first valid frame when no
+        address was set.
+        """
+        if serial and self.serial and serial != self.serial:
+            raise _Rejected(
+                f"it reports inverter serial {serial}, this entry belongs to "
+                f"{self.serial}"
+            )
+        learned = False
+        if serial and not self.serial:
+            self.serial = serial
+            learned = True
+        if peer_ip and not self._datalogger_ip and not self._datalogger_host:
+            self._datalogger_ip = peer_ip
+            learned = True
+        if learned and self.on_identity is not None:
+            self.on_identity(self.serial, self._datalogger_ip)
 
     def _handle_data_frame(self, frame: bytes) -> None:
-        serial = frame[8:18].decode("ascii", errors="replace").rstrip("\x00")
-        self._learn_serial(serial)
         for offset, (key, divisor) in FIELDS.items():
             self.data[key] = struct.unpack_from(">H", frame, offset)[0] / divisor
         self.data["pv_total_power"] = self.data.get("pv1_power", 0) + self.data.get(
@@ -293,14 +370,19 @@ class AbsaarLocalHub:
     @callback
     def _schedule_offline(self) -> None:
         self._cancel_offline_timer()
-        self._offline_timer = self._hass.loop.call_later(
-            OFFLINE_GRACE, self._set_online, False
+        self._offline_timer = async_call_later(
+            self._hass, OFFLINE_GRACE, self._went_offline
         )
+
+    @callback
+    def _went_offline(self, _now) -> None:
+        self._offline_timer = None
+        self._set_online(False)
 
     @callback
     def _cancel_offline_timer(self) -> None:
         if self._offline_timer is not None:
-            self._offline_timer.cancel()
+            self._offline_timer()
             self._offline_timer = None
 
     @callback
@@ -313,33 +395,32 @@ class AbsaarLocalHub:
 
     async def _ip_check_loop(self) -> None:
         while True:
+            # Wait first: right after a (re)start the datalogger has not
+            # connected yet, and its destination is probably fine.
+            await asyncio.sleep(self._ip_check_interval)
             # While the datalogger is connected its target is evidently
             # correct — and the HF-LPT230's tiny web server usually stops
             # answering while its TCP tunnel is busy, so probing it now would
             # only produce noise. Check only while we get no data.
             if self.online:
                 _LOGGER.debug("Datalogger connected, skipping IP check")
+                continue
+            try:
+                await self._hass.async_add_executor_job(self._check_datalogger_target)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001 - keep the loop alive
+                # The datalogger is off every night and its WiFi link is weak:
+                # report an outage once, and once when it is reachable again.
+                self._check_failures += 1
+                if self._check_failures == 1:
+                    _LOGGER.info("Datalogger web interface not reachable: %s", err)
+                else:
+                    _LOGGER.debug("Datalogger IP check failed: %s", err)
             else:
-                try:
-                    await self._hass.async_add_executor_job(
-                        self._check_datalogger_target
-                    )
-                    self._check_failures = 0
-                except asyncio.CancelledError:
-                    raise
-                except Exception as err:  # noqa: BLE001 - keep the loop alive
-                    # A weak WiFi link fails here routinely; warn on the
-                    # first failure and then only every tenth, else debug.
-                    self._check_failures += 1
-                    if self._check_failures == 1 or self._check_failures % 10 == 0:
-                        _LOGGER.warning(
-                            "Datalogger IP check failed (%s in a row): %s",
-                            self._check_failures,
-                            err,
-                        )
-                    else:
-                        _LOGGER.debug("Datalogger IP check failed: %s", err)
-            await asyncio.sleep(self._ip_check_interval)
+                if self._check_failures:
+                    _LOGGER.info("Datalogger web interface reachable again")
+                self._check_failures = 0
 
     def _check_datalogger_target(self) -> None:
         auth = HTTPBasicAuth(self._datalogger_username, self._datalogger_password)
@@ -373,24 +454,33 @@ class AbsaarLocalHub:
             )
             return
 
-        match = IP_SETTING_RE.search(resp.text)
-        if not match:
+        settings = dict(SETTING_RE.findall(resp.text))
+        current = settings.get("ip")
+        if not current:
             # Never rewrite blindly: an unparseable page (login redirect,
             # firmware variant) must not trigger a reconfigure/restart loop.
             _LOGGER.warning(
                 "Could not parse datalogger settings page, skipping IP check"
             )
             return
+        current_port = settings.get("port", str(self._port))
 
-        target = self._listener_ip or self._detect_listener_ip()
+        # Only an address the user entered is ever written to the datalogger.
+        target = self._listener_ip
         if not target:
-            _LOGGER.warning(
-                "Cannot determine own IP for the datalogger, skipping IP check"
-            )
+            if current != self._unset_target_warned:
+                self._unset_target_warned = current
+                _LOGGER.warning(
+                    "Datalogger sends its data to %s:%s. To let the integration "
+                    "correct this, set the Home Assistant IP for the datalogger "
+                    "under Configure (this host is probably %s)",
+                    current,
+                    current_port,
+                    self._detect_listener_ip() or "unknown",
+                )
             return
 
-        current = match.group(1)
-        if current == target:
+        if current == target and current_port == str(self._port):
             if self._verified_target != current:
                 self._verified_target = current
                 _LOGGER.info(
@@ -404,31 +494,37 @@ class AbsaarLocalHub:
         wait = self._repoint_wait()
         if wait > 0:
             _LOGGER.debug(
-                "Datalogger points at %s, next re-point attempt in %ss",
+                "Datalogger points at %s:%s, next re-point attempt in %ss",
                 current,
+                current_port,
                 int(wait),
             )
             return
         if self._repoint_count:
             _LOGGER.warning(
-                "Datalogger points at %s again after %s re-point attempt(s): "
+                "Datalogger points at %s:%s again after %s re-point attempt(s): "
                 "something keeps resetting it, so further attempts are spaced "
                 "out instead of restarting it on every check",
                 current,
+                current_port,
                 self._repoint_count,
             )
         self._repoint_count += 1
         self._last_repoint = time.monotonic()
         _LOGGER.warning(
-            "Datalogger points at %s, re-pointing to %s and restarting it",
+            "Datalogger points at %s:%s, re-pointing to %s:%s and restarting it",
             current,
+            current_port,
             target,
+            self._port,
         )
         headers = {
             "Referer": f"{self._datalogger_url}/port_en.html",
             "Content-Type": "application/x-www-form-urlencoded",
         }
-        requests.post(
+        # TCP client mode toward the listener is what local mode needs; the
+        # connection timeout keeps the value the datalogger already has.
+        resp = requests.post(
             f"{self._datalogger_url}/do_cmd_en.html",
             data={
                 "net_setting_pro": "TCP",
@@ -436,12 +532,19 @@ class AbsaarLocalHub:
                 "net_setting_pro_sel": "TCPCLIENT",
                 "net_setting_port": str(self._port),
                 "net_setting_ip": target,
-                "net_setting_to": "300",
+                "net_setting_to": settings.get("to") or DEFAULT_TCP_TIMEOUT,
             },
             auth=auth,
             headers=headers,
             timeout=60,
         )
+        if resp.status_code != 200:
+            _LOGGER.warning(
+                "Datalogger did not accept the new destination (HTTP %s), "
+                "not restarting it",
+                resp.status_code,
+            )
+            return
         time.sleep(2)
         # The web UI posts the restart to success_en.html (captured from a
         # real browser session). Posting it to do_cmd_en.html returns 200

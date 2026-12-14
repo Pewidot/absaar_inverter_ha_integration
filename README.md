@@ -8,7 +8,7 @@
 
 Home Assistant integration for Absaar inverters, with cloud and local connections.
 
-Tested with Home Assistant 2026.10.1.
+Requires Home Assistant 2026.3 or newer. Tested with Home Assistant 2026.10.1.
 
 | | Cloud | Local |
 | --- | --- | --- |
@@ -25,6 +25,12 @@ Tested with Home Assistant 2026.10.1.
 4. Choose **Cloud** or **Local**.
 
 Manual installation: copy `custom_components/absaar` into your Home Assistant `custom_components` directory, then follow steps 2–4. Setup is through the UI; YAML configuration is not supported.
+
+### Updating to 2.4.0
+
+- Local mode only accepts connections from your datalogger. Its address is learned from the first connection after the update, or you can set it under **Configure**.
+- The datalogger's destination is only corrected automatically if **Home Assistant IP the datalogger sends to** is set. Open **Configure** once and confirm the pre-filled address.
+- Cloud sensors are named after their device now, for example "Absaar Garage AC Power". Entity IDs stay the same.
 
 ### Updating from 2.2.1 or earlier
 
@@ -48,15 +54,16 @@ If you change the app password, the integration stops polling and Home Assistant
 Local mode has been tested with the **GT800TL**. Other models using the same datalogger protocol are unverified.
 
 1. Reserve IP addresses for Home Assistant and the datalogger in your router.
-2. Choose a **TCP listener port** (default **15444**). The datalogger must be able to reach this port on Home Assistant. For container installations, publish the same TCP port or use host networking.
-3. Enter the datalogger's web address and web credentials to manage its destination automatically. Set **Home Assistant IP for the datalogger** to the address it can reach; otherwise it is detected automatically.
-4. Submit. The inverter serial is learned from the first connection.
+2. Choose a **TCP listener port** (default **15444**). The datalogger must be able to reach this port on Home Assistant. For container installations, use host networking, so Home Assistant sees the datalogger's real address.
+3. Enter the **Datalogger IP address**, or leave it empty to accept the first datalogger that connects. Connections from any other address are refused.
+4. Optional: enter the datalogger's web address and web credentials to manage its destination automatically. **Home Assistant IP the datalogger sends to** is pre-filled with Home Assistant's address; check that the datalogger can reach it.
+5. Submit. The inverter serial is learned from the first connection. After that, a datalogger reporting a different serial is refused.
 
 For manual configuration, leave the datalogger web address empty and set its destination in its own web interface: **TCP client**, Home Assistant's IP and the chosen listener port.
 
-Local mode redirects the datalogger away from the vendor cloud, so new readings may stop appearing in the EMS app. Automatic destination changes restart the datalogger. Repeated corrections are spaced out, up to one hour apart.
+Local mode redirects the datalogger away from the vendor cloud, so new readings may stop appearing in the EMS app. The integration only changes the destination address and port, keeps the datalogger's other settings, and restarts it only after the change was saved. Repeated corrections are spaced out, up to one hour apart. Without a set **Home Assistant IP the datalogger sends to**, a wrong destination is only reported in the log.
 
-Use **Configure** on the integration entry to update the datalogger address, credentials or query interval later.
+Use **Configure** on the integration entry to update the datalogger's IP address, web address, credentials or query interval later. If the datalogger gets a new IP address, the log shows which connection was refused.
 
 ## Sensors and energy
 

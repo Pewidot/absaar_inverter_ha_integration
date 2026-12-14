@@ -1,18 +1,21 @@
 """The Absaar Inverter integration."""
 
 import logging
+from dataclasses import dataclass
 from datetime import timedelta
 
 import homeassistant.util.dt as dt_util
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_USERNAME, CONF_PASSWORD, CONF_PORT, Platform
+from homeassistant.const import CONF_PASSWORD, CONF_PORT, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .api import AbsaarAPI, AbsaarAuthError, AbsaarConnectionError
 from .const import (
     CONF_CONNECTION_TYPE,
+    CONF_DATALOGGER_IP,
     CONF_DATALOGGER_PASSWORD,
     CONF_DATALOGGER_URL,
     CONF_DATALOGGER_USERNAME,
@@ -29,7 +32,6 @@ from .const import (
     DEFAULT_PORT,
     DOMAIN,
 )
-from .api import AbsaarAPI, AbsaarAuthError, AbsaarConnectionError
 from .local import AbsaarLocalHub
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,6 +66,17 @@ _DATA_TIME_KEYS = (
 )
 
 
+@dataclass
+class AbsaarData:
+    """What a config entry runs: a cloud coordinator or a local hub."""
+
+    coordinator: "AbsaarDataUpdateCoordinator | None" = None
+    hub: AbsaarLocalHub | None = None
+
+
+type AbsaarConfigEntry = ConfigEntry[AbsaarData]
+
+
 def _local_option(entry: ConfigEntry, key: str, default):
     """Read a local-mode setting; options (reconfigurable) win over data."""
     return entry.options.get(key, entry.data.get(key, default))
@@ -74,10 +87,8 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
     await hass.config_entries.async_reload(entry.entry_id)
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: AbsaarConfigEntry) -> bool:
     """Set up Absaar Inverter from a config entry."""
-    hass.data.setdefault(DOMAIN, {})
-
     # Entries created before 2.0.0 have no connection_type and are cloud.
     connection_type = entry.data.get(CONF_CONNECTION_TYPE, CONNECTION_TYPE_CLOUD)
 
@@ -99,33 +110,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             ip_check_interval=_local_option(
                 entry, CONF_IP_CHECK_INTERVAL, DEFAULT_IP_CHECK_INTERVAL
             ),
+            # Set under Configure or learned from the first connection
+            datalogger_ip=entry.data.get(CONF_DATALOGGER_IP, ""),
         )
 
         @callback
-        def _serial_learned(serial: str) -> None:
-            """Re-anchor unique IDs to the inverter serial once it is known.
+        def _identity_learned(serial: str, datalogger_ip: str) -> None:
+            """Store the inverter serial and datalogger address once known.
 
             Entities start out keyed to the config entry ID. As soon as the
             hardware serial is known, migrate the registry and persist the
             serial, so removing and re-adding the entry later reuses the same
             entities (and keeps their long-term statistics).
             """
-            stored = (entry.data.get(CONF_SERIAL) or "").strip()
-            if serial == stored:
-                return
-            old_base = stored or entry.entry_id
-            registry = er.async_get(hass)
-            for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
-                if entity.unique_id.startswith(f"{old_base}_"):
-                    registry.async_update_entity(
-                        entity.entity_id,
-                        new_unique_id=f"{serial}{entity.unique_id[len(old_base) :]}",
-                    )
-            hass.config_entries.async_update_entry(
-                entry, data={**entry.data, CONF_SERIAL: serial}
-            )
+            data = dict(entry.data)
+            stored = (data.get(CONF_SERIAL) or "").strip()
+            if serial and not stored:
+                registry = er.async_get(hass)
+                prefix = f"{entry.entry_id}_"
+                for entity in er.async_entries_for_config_entry(
+                    registry, entry.entry_id
+                ):
+                    if entity.unique_id.startswith(prefix):
+                        registry.async_update_entity(
+                            entity.entity_id,
+                            new_unique_id=f"{serial}_{entity.unique_id[len(prefix) :]}",
+                        )
+                data[CONF_SERIAL] = serial
+            if datalogger_ip and not data.get(CONF_DATALOGGER_IP):
+                data[CONF_DATALOGGER_IP] = datalogger_ip
+            if data != entry.data:
+                hass.config_entries.async_update_entry(entry, data=data)
 
-        hub.on_serial = _serial_learned
+        hub.on_identity = _identity_learned
 
         try:
             await hub.async_start()
@@ -134,7 +151,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 f"Cannot listen on TCP port {hub.port}: {err}"
             ) from err
 
-        hass.data[DOMAIN][entry.entry_id] = {"hub": hub}
+        entry.runtime_data = AbsaarData(hub=hub)
         entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     else:
         username = entry.data[CONF_USERNAME]
@@ -152,15 +169,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ConfigEntryNotReady(str(err)) from err
 
         # Create coordinator
-        coordinator = AbsaarDataUpdateCoordinator(hass, api)
+        coordinator = AbsaarDataUpdateCoordinator(hass, entry, api)
 
         # Fetch initial data
         await coordinator.async_config_entry_first_refresh()
 
-        hass.data[DOMAIN][entry.entry_id] = {
-            "coordinator": coordinator,
-            "api": api,
-        }
+        entry.runtime_data = AbsaarData(coordinator=coordinator)
 
     # Set up platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -168,13 +182,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: AbsaarConfigEntry) -> bool:
     """Unload a config entry."""
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        stored = hass.data[DOMAIN].pop(entry.entry_id)
-        hub = stored.get("hub")
-        if hub is not None:
-            await hub.async_stop()
+        if entry.runtime_data.hub is not None:
+            await entry.runtime_data.hub.async_stop()
 
     return unload_ok
 
@@ -182,7 +194,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 class AbsaarDataUpdateCoordinator(DataUpdateCoordinator):
     """Class to manage fetching Absaar data."""
 
-    def __init__(self, hass: HomeAssistant, api: AbsaarAPI) -> None:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, api: AbsaarAPI) -> None:
         """Initialize."""
         self.api = api
         # Per-station last accepted daily value: power_id -> {"value", "time"}.
@@ -190,6 +202,7 @@ class AbsaarDataUpdateCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
             update_interval=SCAN_INTERVAL,
         )
@@ -201,7 +214,7 @@ class AbsaarDataUpdateCoordinator(DataUpdateCoordinator):
         except AbsaarAuthError as err:
             # Stops polling and asks the user to sign in again.
             raise ConfigEntryAuthFailed(str(err)) from err
-        except Exception as err:
+        except AbsaarConnectionError as err:
             raise UpdateFailed(f"Error communicating with API: {err}") from err
         return self._sanitize_daily_generation(data)
 

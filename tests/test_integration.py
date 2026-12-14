@@ -7,6 +7,7 @@ import pytest
 from homeassistant.config_entries import SOURCE_USER
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import selector
 from homeassistant.loader import async_get_integration
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -155,7 +156,7 @@ async def test_local_entry_updates_and_retains_energy_offline(hass):
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        hub = hass.data[DOMAIN][entry.entry_id]["hub"]
+        hub = entry.runtime_data.hub
         hub.data.update({"ac_power": 350, "total_energy": 100.0})
         hub._set_online(True)
         await hass.async_block_till_done()
@@ -190,3 +191,92 @@ async def test_local_options_keep_entry_and_serial(hass):
     assert entry.options["poll_delay"] == 10
     assert entry.data["serial"] == "TEST000001"
     assert entry.unique_id == "local_15444"
+
+
+def _password_fields_are_masked(schema) -> list[str]:
+    """Return the password fields of a form, failing if one shows clear text."""
+    fields = [key.schema for key in schema.schema if "password" in key.schema]
+    for key, value in schema.schema.items():
+        if "password" in key.schema:
+            assert isinstance(value, selector.TextSelector), key.schema
+            assert value.config["type"] == selector.TextSelectorType.PASSWORD
+    return fields
+
+
+async def test_password_fields_are_masked(hass):
+    with patch(
+        "custom_components.absaar.config_flow._port_is_free",
+        new=AsyncMock(return_value=True),
+    ):
+        for mode, expected in (
+            ("cloud", ["password"]),
+            ("local", ["datalogger_password"]),
+        ):
+            result = await hass.config_entries.flow.async_init(
+                DOMAIN, context={"source": SOURCE_USER}
+            )
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], {"next_step_id": mode}
+            )
+            assert _password_fields_are_masked(result["data_schema"]) == expected
+
+    cloud = MockConfigEntry(
+        domain=DOMAIN,
+        data={"connection_type": "cloud", "username": "test-user", "password": "old"},
+        unique_id="test-user",
+    )
+    cloud.add_to_hass(hass)
+    result = await cloud.start_reauth_flow(hass)
+    assert _password_fields_are_masked(result["data_schema"]) == ["password"]
+
+    local = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "connection_type": "local",
+            "port": 15444,
+            "datalogger_password": "secret",
+        },
+        unique_id="local_15444",
+    )
+    local.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(local.entry_id)
+    assert _password_fields_are_masked(result["data_schema"]) == ["datalogger_password"]
+    # The stored password stays the default, so saving keeps it
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"poll_delay": 10}
+    )
+    assert local.options["datalogger_password"] == "secret"
+
+
+async def test_cloud_inverter_added_later_gets_entities(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"username": "test-user", "password": "test-password"},
+        unique_id="test-user",
+    )
+    entry.add_to_hass(hass)
+    with patch("custom_components.absaar.AbsaarAPI") as api:
+        api.return_value.fetch_all_data.return_value = deepcopy(CLOUD_DATA)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        registry = er.async_get(hass)
+        assert not registry.async_get_entity_id("sensor", DOMAIN, "second_acPower")
+
+        data = deepcopy(CLOUD_DATA)
+        data["stations"][0]["collectors"].append(
+            {
+                "inverter_id": "second",
+                "collector_name": "Garage",
+                "data": {"acPower": 120},
+            }
+        )
+        api.return_value.fetch_all_data.return_value = data
+        await entry.runtime_data.coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+        second = registry.async_get_entity_id("sensor", DOMAIN, "second_acPower")
+        state = hass.states.get(second)
+        assert state.state == "120"
+        # Named after its own device, not after the station
+        assert state.attributes["friendly_name"] == "Absaar Garage AC Power"
+        assert await hass.config_entries.async_unload(entry.entry_id)

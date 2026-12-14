@@ -1,7 +1,5 @@
 """Sensor platform for Absaar Inverter integration."""
 
-import logging
-
 import homeassistant.util.dt as dt_util
 from homeassistant.components.sensor import (
     RestoreSensor,
@@ -10,7 +8,16 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import (
+    UnitOfElectricCurrent,
+    UnitOfElectricPotential,
+    UnitOfEnergy,
+    UnitOfFrequency,
+    UnitOfPower,
+    UnitOfTemperature,
+)
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_change
@@ -22,20 +29,107 @@ from .const import CONF_SERIAL, DOMAIN
 # counter; larger deltas are counter glitches (e.g. re-initialisation).
 MAX_PLAUSIBLE_DELTA_KWH = 50.0
 
-_LOGGER = logging.getLogger(__name__)
 
 # key, name, unit, device_class for local (direct TCP) mode
 LOCAL_SENSOR_DEFINITIONS = [
-    ("ac_power", "AC Power", "W", SensorDeviceClass.POWER),
-    ("ac_voltage", "AC Voltage", "V", SensorDeviceClass.VOLTAGE),
-    ("ac_frequency", "AC Frequency", "Hz", SensorDeviceClass.FREQUENCY),
-    ("pv1_power", "PV1 Power", "W", SensorDeviceClass.POWER),
-    ("pv2_power", "PV2 Power", "W", SensorDeviceClass.POWER),
-    ("pv_total_power", "PV Total Power", "W", SensorDeviceClass.POWER),
-    ("pv1_voltage", "PV1 Voltage", "V", SensorDeviceClass.VOLTAGE),
-    ("pv2_voltage", "PV2 Voltage", "V", SensorDeviceClass.VOLTAGE),
-    ("pv1_current", "PV1 Current", "A", SensorDeviceClass.CURRENT),
-    ("pv2_current", "PV2 Current", "A", SensorDeviceClass.CURRENT),
+    ("ac_power", "AC Power", UnitOfPower.WATT, SensorDeviceClass.POWER),
+    (
+        "ac_voltage",
+        "AC Voltage",
+        UnitOfElectricPotential.VOLT,
+        SensorDeviceClass.VOLTAGE,
+    ),
+    (
+        "ac_frequency",
+        "AC Frequency",
+        UnitOfFrequency.HERTZ,
+        SensorDeviceClass.FREQUENCY,
+    ),
+    ("pv1_power", "PV1 Power", UnitOfPower.WATT, SensorDeviceClass.POWER),
+    ("pv2_power", "PV2 Power", UnitOfPower.WATT, SensorDeviceClass.POWER),
+    ("pv_total_power", "PV Total Power", UnitOfPower.WATT, SensorDeviceClass.POWER),
+    (
+        "pv1_voltage",
+        "PV1 Voltage",
+        UnitOfElectricPotential.VOLT,
+        SensorDeviceClass.VOLTAGE,
+    ),
+    (
+        "pv2_voltage",
+        "PV2 Voltage",
+        UnitOfElectricPotential.VOLT,
+        SensorDeviceClass.VOLTAGE,
+    ),
+    (
+        "pv1_current",
+        "PV1 Current",
+        UnitOfElectricCurrent.AMPERE,
+        SensorDeviceClass.CURRENT,
+    ),
+    (
+        "pv2_current",
+        "PV2 Current",
+        UnitOfElectricCurrent.AMPERE,
+        SensorDeviceClass.CURRENT,
+    ),
+]
+
+
+# key, name, unit, device_class of the cloud inverter readings
+CLOUD_INVERTER_SENSORS = [
+    ("acPower", "AC Power", UnitOfPower.WATT, SensorDeviceClass.POWER),
+    (
+        "acVoltage",
+        "AC Voltage",
+        UnitOfElectricPotential.VOLT,
+        SensorDeviceClass.VOLTAGE,
+    ),
+    ("acFrequency", "AC Frequency", UnitOfFrequency.HERTZ, SensorDeviceClass.FREQUENCY),
+    (
+        "acElectric",
+        "AC Current",
+        UnitOfElectricCurrent.AMPERE,
+        SensorDeviceClass.CURRENT,
+    ),
+    ("pv1Power", "PV1 Power", UnitOfPower.WATT, SensorDeviceClass.POWER),
+    ("pv2Power", "PV2 Power", UnitOfPower.WATT, SensorDeviceClass.POWER),
+    (
+        "pv1Voltage",
+        "PV1 Voltage",
+        UnitOfElectricPotential.VOLT,
+        SensorDeviceClass.VOLTAGE,
+    ),
+    (
+        "pv2Voltage",
+        "PV2 Voltage",
+        UnitOfElectricPotential.VOLT,
+        SensorDeviceClass.VOLTAGE,
+    ),
+    (
+        "pv1Electric",
+        "PV1 Current",
+        UnitOfElectricCurrent.AMPERE,
+        SensorDeviceClass.CURRENT,
+    ),
+    (
+        "pv2Electric",
+        "PV2 Current",
+        UnitOfElectricCurrent.AMPERE,
+        SensorDeviceClass.CURRENT,
+    ),
+    ("inPower", "Input Power", UnitOfPower.WATT, SensorDeviceClass.POWER),
+    (
+        "temperature",
+        "Temperature",
+        UnitOfTemperature.CELSIUS,
+        SensorDeviceClass.TEMPERATURE,
+    ),
+]
+
+# key, name of the cloud station energy counters
+CLOUD_STATION_SENSORS = [
+    ("dailyPowerGeneration", "Daily Power Generation"),
+    ("totalPowerGeneration", "Total Power Generation"),
 ]
 
 
@@ -45,90 +139,60 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Absaar sensors from a config entry."""
-    stored = hass.data[DOMAIN][config_entry.entry_id]
+    stored = config_entry.runtime_data
 
-    if "hub" in stored:
-        _setup_local_entities(stored["hub"], config_entry, async_add_entities)
+    if stored.hub is not None:
+        _setup_local_entities(stored.hub, config_entry, async_add_entities)
         return
 
-    coordinator = stored["coordinator"]
+    coordinator = stored.coordinator
+    known: set[tuple[str, str]] = set()
 
-    entities = []
-
-    # Get data from coordinator
-    data = coordinator.data
-
-    if not data or "stations" not in data:
-        _LOGGER.warning("No station data available")
-        return
-
-    for station in data["stations"]:
-        power_id = station["power_id"]
-        power_name = station["power_name"]
-
-        # Station-level sensors
-        entities.append(
-            AbsaarStationSensor(
-                coordinator,
-                power_id,
-                power_name,
-                "dailyPowerGeneration",
-                "Daily Power Generation",
-                "kWh",
-            )
-        )
-        entities.append(
-            AbsaarStationSensor(
-                coordinator,
-                power_id,
-                power_name,
-                "totalPowerGeneration",
-                "Total Power Generation",
-                "kWh",
-            )
-        )
-
-        # Inverter sensors
-        for collector in station.get("collectors", []):
-            inverter_id = collector["inverter_id"]
-            collector_name = collector["collector_name"]
-
-            # Define sensors with their keys and units
-            sensor_definitions = [
-                ("acPower", "AC Power", "W", SensorDeviceClass.POWER),
-                ("acVoltage", "AC Voltage", "V", SensorDeviceClass.VOLTAGE),
-                ("acFrequency", "AC Frequency", "Hz", SensorDeviceClass.FREQUENCY),
-                ("acElectric", "AC Current", "A", SensorDeviceClass.CURRENT),
-                ("pv1Power", "PV1 Power", "W", SensorDeviceClass.POWER),
-                ("pv2Power", "PV2 Power", "W", SensorDeviceClass.POWER),
-                ("pv1Voltage", "PV1 Voltage", "V", SensorDeviceClass.VOLTAGE),
-                ("pv2Voltage", "PV2 Voltage", "V", SensorDeviceClass.VOLTAGE),
-                ("pv1Electric", "PV1 Current", "A", SensorDeviceClass.CURRENT),
-                ("pv2Electric", "PV2 Current", "A", SensorDeviceClass.CURRENT),
-                ("inPower", "Input Power", "W", SensorDeviceClass.POWER),
-                ("temperature", "Temperature", "°C", SensorDeviceClass.TEMPERATURE),
-            ]
-
-            for sensor_key, sensor_name, unit, device_class in sensor_definitions:
-                entities.append(
+    @callback
+    def _add_new_entities() -> None:
+        """Add stations and inverters not seen before, also after setup."""
+        entities: list[SensorEntity] = []
+        for station in (coordinator.data or {}).get("stations", []):
+            power_id = station["power_id"]
+            power_name = station["power_name"]
+            if ("station", power_id) not in known:
+                known.add(("station", power_id))
+                entities.extend(
+                    AbsaarStationSensor(coordinator, power_id, power_name, key, name)
+                    for key, name in CLOUD_STATION_SENSORS
+                )
+            for collector in station.get("collectors", []):
+                inverter_id = collector["inverter_id"]
+                if ("inverter", inverter_id) in known:
+                    continue
+                known.add(("inverter", inverter_id))
+                entities.extend(
                     AbsaarInverterSensor(
                         coordinator,
                         power_id,
-                        power_name,
                         inverter_id,
-                        collector_name,
-                        sensor_key,
-                        sensor_name,
+                        collector["collector_name"],
+                        key,
+                        name,
                         unit,
                         device_class,
                     )
+                    for key, name, unit, device_class in CLOUD_INVERTER_SENSORS
                 )
+        if entities:
+            async_add_entities(entities)
 
-    async_add_entities(entities)
+    _add_new_entities()
+    config_entry.async_on_unload(coordinator.async_add_listener(_add_new_entities))
 
 
 class AbsaarStationSensor(CoordinatorEntity, SensorEntity):
     """Sensor for station-level data."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
 
     def __init__(
         self,
@@ -137,18 +201,19 @@ class AbsaarStationSensor(CoordinatorEntity, SensorEntity):
         power_name: str,
         sensor_key: str,
         sensor_name: str,
-        unit: str,
     ):
         """Initialize the sensor."""
         super().__init__(coordinator)
         self._power_id = power_id
-        self._power_name = power_name
         self._sensor_key = sensor_key
-        self._attr_name = f"{power_name} {sensor_name}"
+        self._attr_name = sensor_name
         self._attr_unique_id = f"{power_id}_{sensor_key}"
-        self._attr_native_unit_of_measurement = unit
-        self._attr_device_class = SensorDeviceClass.ENERGY
-        self._attr_state_class = SensorStateClass.TOTAL_INCREASING
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, power_id)},
+            name=f"Absaar {power_name}",
+            manufacturer="Absaar",
+            model="EMS Station",
+        )
 
     @property
     def native_value(self):
@@ -162,25 +227,17 @@ class AbsaarStationSensor(CoordinatorEntity, SensorEntity):
 
         return None
 
-    @property
-    def device_info(self):
-        """Return device information about this entity."""
-        return {
-            "identifiers": {(DOMAIN, self._power_id)},
-            "name": f"Absaar {self._power_name}",
-            "manufacturer": "Absaar",
-            "model": "EMS Station",
-        }
-
 
 class AbsaarInverterSensor(CoordinatorEntity, SensorEntity):
     """Sensor for inverter data."""
+
+    _attr_has_entity_name = True
+    _attr_state_class = SensorStateClass.MEASUREMENT
 
     def __init__(
         self,
         coordinator,
         power_id: str,
-        power_name: str,
         inverter_id: str,
         collector_name: str,
         sensor_key: str,
@@ -191,15 +248,18 @@ class AbsaarInverterSensor(CoordinatorEntity, SensorEntity):
         """Initialize the sensor."""
         super().__init__(coordinator)
         self._power_id = power_id
-        self._power_name = power_name
         self._inverter_id = inverter_id
-        self._collector_name = collector_name
         self._sensor_key = sensor_key
-        self._attr_name = f"{power_name} {sensor_name}"
+        self._attr_name = sensor_name
         self._attr_unique_id = f"{inverter_id}_{sensor_key}"
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
-        self._attr_state_class = SensorStateClass.MEASUREMENT
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, inverter_id)},
+            name=f"Absaar {collector_name}",
+            manufacturer="Absaar",
+            model="Inverter",
+        )
 
     @property
     def native_value(self):
@@ -215,16 +275,16 @@ class AbsaarInverterSensor(CoordinatorEntity, SensorEntity):
 
         return None
 
-    @property
-    def device_info(self):
-        """Return device information about this entity."""
-        return {
-            "identifiers": {(DOMAIN, self._inverter_id)},
-            "name": f"Absaar {self._collector_name}",
-            "manufacturer": "Absaar",
-            "model": "Inverter",
-            "via_device": (DOMAIN, self._power_id),
-        }
+
+def _local_device_info(hub, config_entry: ConfigEntry) -> DeviceInfo:
+    """Describe the locally connected inverter."""
+    return DeviceInfo(
+        identifiers={(DOMAIN, config_entry.entry_id)},
+        name=config_entry.title,
+        manufacturer="Absaar",
+        model="Inverter (local)",
+        serial_number=hub.serial or None,
+    )
 
 
 def _setup_local_entities(
@@ -258,7 +318,7 @@ def _setup_local_entities(
             id_base,
             "total_energy",
             "Total Energy",
-            "kWh",
+            UnitOfEnergy.KILO_WATT_HOUR,
             SensorDeviceClass.ENERGY,
             SensorStateClass.TOTAL_INCREASING,
         )
@@ -317,14 +377,9 @@ class AbsaarLocalSensor(SensorEntity):
         return self._hub.data.get(self._key)
 
     @property
-    def device_info(self):
+    def device_info(self) -> DeviceInfo:
         """Return device information about this entity."""
-        return {
-            "identifiers": {(DOMAIN, self._entry.entry_id)},
-            "name": self._entry.title,
-            "manufacturer": "Absaar",
-            "model": "Inverter (local)",
-        }
+        return _local_device_info(self._hub, self._entry)
 
 
 class AbsaarLocalEnergySensor(AbsaarLocalSensor, RestoreSensor):
@@ -382,7 +437,7 @@ class AbsaarLocalDailyEnergySensor(RestoreSensor):
         self._entry = config_entry
         self._attr_name = "Daily Energy"
         self._attr_unique_id = f"{id_base}_daily_energy"
-        self._attr_native_unit_of_measurement = "kWh"
+        self._attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
         self._attr_device_class = SensorDeviceClass.ENERGY
         self._attr_state_class = SensorStateClass.TOTAL_INCREASING
         self._daily = 0.0
@@ -457,14 +512,9 @@ class AbsaarLocalDailyEnergySensor(RestoreSensor):
         }
 
     @property
-    def device_info(self):
+    def device_info(self) -> DeviceInfo:
         """Return device information about this entity."""
-        return {
-            "identifiers": {(DOMAIN, self._entry.entry_id)},
-            "name": self._entry.title,
-            "manufacturer": "Absaar",
-            "model": "Inverter (local)",
-        }
+        return _local_device_info(self._hub, self._entry)
 
 
 class AbsaarLocalStatusSensor(SensorEntity):
@@ -472,12 +522,14 @@ class AbsaarLocalStatusSensor(SensorEntity):
 
     _attr_should_poll = False
     _attr_has_entity_name = True
+    _attr_translation_key = "status"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["online", "offline"]
 
     def __init__(self, hub, config_entry: ConfigEntry, id_base: str):
         """Initialize the sensor."""
         self._hub = hub
         self._entry = config_entry
-        self._attr_name = "Status"
         self._attr_unique_id = f"{id_base}_status"
 
     async def async_added_to_hass(self):
@@ -497,21 +549,6 @@ class AbsaarLocalStatusSensor(SensorEntity):
         return "online" if self._hub.online else "offline"
 
     @property
-    def extra_state_attributes(self):
-        """Expose serial and last packet time."""
-        return {
-            "serial": self._hub.serial or None,
-            "last_seen": self._hub.last_seen.isoformat()
-            if self._hub.last_seen
-            else None,
-        }
-
-    @property
-    def device_info(self):
+    def device_info(self) -> DeviceInfo:
         """Return device information about this entity."""
-        return {
-            "identifiers": {(DOMAIN, self._entry.entry_id)},
-            "name": self._entry.title,
-            "manufacturer": "Absaar",
-            "model": "Inverter (local)",
-        }
+        return _local_device_info(self._hub, self._entry)
