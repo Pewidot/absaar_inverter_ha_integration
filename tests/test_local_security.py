@@ -146,12 +146,15 @@ async def test_status_sensor_is_translated_enum(hass, local_entry):
     assert "last_seen" not in state.attributes
 
 
-def settings_page(ip: str, port: str = "15444", timeout: str = "120") -> MagicMock:
+def settings_page(ip: str, **changes: str | None) -> MagicMock:
+    """Settings page in TCP client mode; a value of None leaves it out."""
+    values = {"ip": ip, "port": "15444", "to": "120", "pro": "TCP", "cs": "CLIENT"}
+    values.update(changes)
     page = MagicMock(status_code=200)
-    page.text = (
-        f'var net_setting_ip = "{ip}";\n'
-        f'var net_setting_port = "{port}";\n'
-        f'var net_setting_to = "{timeout}";\n'
+    page.text = "".join(
+        f'var net_setting_{key} = "{value}";\n'
+        for key, value in values.items()
+        if value is not None
     )
     return page
 
@@ -206,10 +209,35 @@ async def test_keeper_repoints_and_keeps_the_timeout(hass, web):
         keeper(hass, "192.168.1.10")._check_datalogger_target
     )
     save, restart = web.post.call_args_list
-    assert save.kwargs["data"]["net_setting_ip"] == "192.168.1.10"
-    assert save.kwargs["data"]["net_setting_port"] == "15444"
-    assert save.kwargs["data"]["net_setting_to"] == "120"
+    assert save.kwargs["data"] == {
+        "net_setting_pro": "TCP",
+        "net_setting_cs": "CLIENT",
+        "net_setting_pro_sel": "TCPCLIENT",
+        "net_setting_port": "15444",
+        "net_setting_ip": "192.168.1.10",
+        "net_setting_to": "120",
+    }
     assert restart.kwargs["data"] == {"HF_PROCESS_CMD": "RESTART"}
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"to": None}, "does not show the connection timeout"),
+        ({"to": ""}, "does not show the connection timeout"),
+        ({"pro": None, "cs": None}, "protocol, client/server mode"),
+        ({"pro": "UDP"}, "shows UDP CLIENT instead of TCP client"),
+        ({"cs": "SERVER"}, "shows TCP SERVER instead of TCP client"),
+    ],
+)
+async def test_keeper_writes_only_what_it_read(hass, web, caplog, changes, reason):
+    web.get.return_value = settings_page("47.0.0.1", **changes)
+    hub = keeper(hass, "192.168.1.10")
+    await hass.async_add_executor_job(hub._check_datalogger_target)
+    await hass.async_add_executor_job(hub._check_datalogger_target)
+    web.post.assert_not_called()
+    assert caplog.text.count(reason) == 1
+    assert "nothing written, no restart" in caplog.text
 
 
 async def test_keeper_does_not_restart_when_saving_failed(hass, web):

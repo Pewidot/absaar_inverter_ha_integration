@@ -61,7 +61,7 @@ Local mode has been tested with the **GT800TL**. Other models using the same dat
 
 For manual configuration, leave the datalogger web address empty and set its destination in its own web interface: **TCP client**, Home Assistant's IP and the chosen listener port.
 
-Local mode redirects the datalogger away from the vendor cloud, so new readings may stop appearing in the EMS app. The integration only changes the destination address and port, keeps the datalogger's other settings, and restarts it only after the change was saved. Repeated corrections are spaced out, up to one hour apart. Without a set **Home Assistant IP the datalogger sends to**, a wrong destination is only reported in the log.
+Local mode redirects the datalogger away from the vendor cloud, so new readings may stop appearing in the EMS app. The integration only changes the destination address and port, sends the datalogger's other settings back exactly as it read them, and restarts it only after the change was saved. If the datalogger's settings page does not show its connection timeout, protocol and client/server mode, or shows a mode other than TCP client, nothing is written and a warning in the log names the destination to set by hand. Repeated corrections are spaced out, up to one hour apart. Without a set **Home Assistant IP the datalogger sends to**, a wrong destination is only reported in the log.
 
 Use **Configure** on the integration entry to update the datalogger's IP address, web address, credentials or query interval later. If the datalogger gets a new IP address, the log shows which connection was refused.
 

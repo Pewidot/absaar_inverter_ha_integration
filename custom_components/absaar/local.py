@@ -74,9 +74,13 @@ FIELDS = {
 # The settings page holds the current values as JavaScript variables, e.g.
 # var net_setting_ip = "192.168.1.10";
 SETTING_RE = re.compile(r'var net_setting_(\w+)\s*=\s*"([^"]*)"')
-# Sent when re-pointing if the page shows no timeout of its own; the value
-# the datalogger's web UI posts by default.
-DEFAULT_TCP_TIMEOUT = "300"
+# Settings the save request sends back unchanged. Each must be read from the
+# page; if one is missing, nothing is written.
+KEPT_SETTINGS = {
+    "to": "connection timeout",
+    "pro": "protocol",
+    "cs": "client/server mode",
+}
 
 
 class _Rejected(Exception):
@@ -131,6 +135,7 @@ class AbsaarLocalHub:
         self._check_failures = 0
         self._verified_target: str | None = None
         self._unset_target_warned: str | None = None
+        self._skip_warned: str | None = None
         self._repoint_count = 0
         self._last_repoint = 0.0
         # Set by __init__: called (in the event loop) with the serial and the
@@ -491,6 +496,31 @@ class AbsaarLocalHub:
             return
 
         self._verified_target = None
+        # Only what was read is written back. Without every kept setting, or
+        # when the datalogger is not a TCP client (the only mode local mode
+        # works with), nothing is written and it is not restarted.
+        missing = [name for key, name in KEPT_SETTINGS.items() if not settings.get(key)]
+        if missing:
+            skip = f"does not show the {', '.join(missing)}"
+        elif (settings["pro"], settings["cs"]) != ("TCP", "CLIENT"):
+            skip = f"shows {settings['pro']} {settings['cs']} instead of TCP client"
+        else:
+            skip = None
+        if skip:
+            if skip != self._skip_warned:
+                self._skip_warned = skip
+                _LOGGER.warning(
+                    "Datalogger points at %s:%s, but its settings page %s, so "
+                    "it is not re-pointed (nothing written, no restart). Set "
+                    "the destination %s:%s in its web interface instead",
+                    current,
+                    current_port,
+                    skip,
+                    target,
+                    self._port,
+                )
+            return
+        self._skip_warned = None
         wait = self._repoint_wait()
         if wait > 0:
             _LOGGER.debug(
@@ -522,17 +552,17 @@ class AbsaarLocalHub:
             "Referer": f"{self._datalogger_url}/port_en.html",
             "Content-Type": "application/x-www-form-urlencoded",
         }
-        # TCP client mode toward the listener is what local mode needs; the
-        # connection timeout keeps the value the datalogger already has.
+        # Only the destination changes; everything else is sent back as read.
         resp = requests.post(
             f"{self._datalogger_url}/do_cmd_en.html",
             data={
-                "net_setting_pro": "TCP",
-                "net_setting_cs": "CLIENT",
-                "net_setting_pro_sel": "TCPCLIENT",
+                "net_setting_pro": settings["pro"],
+                "net_setting_cs": settings["cs"],
+                # The form's combined protocol/mode field.
+                "net_setting_pro_sel": settings["pro"] + settings["cs"],
                 "net_setting_port": str(self._port),
                 "net_setting_ip": target,
-                "net_setting_to": settings.get("to") or DEFAULT_TCP_TIMEOUT,
+                "net_setting_to": settings["to"],
             },
             auth=auth,
             headers=headers,
